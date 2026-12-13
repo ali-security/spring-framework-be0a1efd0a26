@@ -17,6 +17,9 @@
 package org.springframework.web.servlet.resource;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -27,10 +30,12 @@ import javax.servlet.http.HttpServletResponse;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
 import org.springframework.core.io.UrlResource;
 import org.springframework.http.HttpMethod;
@@ -376,6 +381,27 @@ public class ResourceHttpRequestHandlerTests {
 		testInvalidPath(requestPath, handler);
 	}
 
+	@Test  // CVE-2025-41242
+	public void shouldRejectTraversalRevealedByDecodingNonAsciiCharacters(@TempDir Path tempDir) throws Exception {
+		// U+012E and U+012F must not be truncated to '.' and '/' while decoding
+		// the path for the resolver, after it has passed validation.
+		Path staticDir = Files.createDirectory(tempDir.resolve("static"));
+		Files.write(tempDir.resolve("secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+
+		ResourceHttpRequestHandler handler = new ResourceHttpRequestHandler();
+		handler.setLocations(Collections.singletonList(new FileSystemResource(staticDir.toString() + "/")));
+		handler.setServletContext(new TestServletContext());
+		handler.afterPropertiesSet();
+
+		for (String path : Arrays.asList(
+				"ĮĮįsecret%2Etxt",
+				"x/../%25C4%25AE%25C4%25AE%25C4%25AFsecret%25252Etxt",
+				"x/%2e%2e/%25C4%25AE%25C4%25AE%25C4%25AFsecret%25252Etxt")) {
+			testInvalidPath(path, handler);
+			assertThat(this.response.getContentAsString()).doesNotContain("secret");
+		}
+	}
+
 	private void testInvalidPath(String requestPath, ResourceHttpRequestHandler handler) throws Exception {
 		this.request.setAttribute(HandlerMapping.PATH_WITHIN_HANDLER_MAPPING_ATTRIBUTE, requestPath);
 		this.response = new MockHttpServletResponse();
@@ -489,6 +515,27 @@ public class ResourceHttpRequestHandlerTests {
 		// Double encoded "../" revealed by decoding twice: input normalized
 		assertThat(this.handler.processPath("/foo/%252E%252E/bar.txt")).isEqualTo("/bar.txt");
 		assertThat(this.handler.processPath("%252E%252E%252Fbar.txt")).isEqualTo("../bar.txt");
+	}
+
+	@Test  // CVE-2025-41242
+	public void processPathWithEncodedNonAsciiCharacters() {
+		// Non-ASCII characters are kept as is while decoding
+		assertThat(this.handler.processPath("/foo/%2E%2E/T%C5%8Dky%C5%8D.txt")).isEqualTo("/Tōkyō.txt");
+		assertThat(this.handler.processPath("/foo/%2E%2E/Tōkyō.txt")).isEqualTo("/Tōkyō.txt");
+		assertThat(this.handler.processPath("/foo/%2E%2E/%20’.txt")).isEqualTo("/ ’.txt");
+		assertThat(this.handler.processPath("/foo/%2E%2E/%20śpřìńġ.txt"))
+				.isEqualTo("/ śpřìńġ.txt");
+
+		// U+012E and U+012F must not be truncated to '.' and '/'
+		assertThat(this.handler.processPath("/foo/%2E%2E/ĮĮįsecret.txt"))
+				.isEqualTo("/ĮĮįsecret.txt");
+		assertThat(this.handler.processPath("ĮĮįsecret%2Etxt")).isEqualTo("ĮĮįsecret%2Etxt");
+
+		// Incomplete or invalid escape sequences: rejected with an empty path
+		assertThat(this.handler.processPath("/foo/%2E%2E/bar%2")).isEmpty();
+		assertThat(this.handler.processPath("/foo/%2E%2E/bar%")).isEmpty();
+		assertThat(this.handler.processPath("/foo/%2E%2E/%zz")).isEmpty();
+		assertThat(this.handler.processPath("/foo/%2E%2E/%１１")).isEmpty();
 	}
 
 	@Test

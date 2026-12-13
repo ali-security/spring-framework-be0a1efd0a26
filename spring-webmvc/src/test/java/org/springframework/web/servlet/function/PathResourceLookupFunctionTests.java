@@ -182,6 +182,70 @@ class PathResourceLookupFunctionTests {
 		assertThat(function.apply(initRequest("GET", "/resources/" + requestPath))).isEmpty();
 	}
 
+	@ParameterizedTest  // CVE-2025-41242
+	@ValueSource(strings = {
+			"ĮĮįsecret%2Etxt",
+			"sub/../%25C4%25AE%25C4%25AE%25C4%25AFsecret%25252Etxt",
+			"sub/%2e%2e/%25C4%25AE%25C4%25AE%25C4%25AFsecret%25252Etxt"
+	})
+	void fileSystemResourceLocationWithTraversalRevealedByDecodingNonAsciiCharacters(
+			String path, @TempDir Path tempDir) throws Exception {
+
+		// U+012E and U+012F must not be truncated to '.' and '/' while decoding
+		// the path for the location, after it has passed validation.
+		Path locationDir = Files.createDirectory(tempDir.resolve("static"));
+		Files.write(tempDir.resolve("secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**",
+				new FileSystemResource(locationDir.toString() + "/"));
+
+		Optional<Resource> result = function.apply(initRequest("GET", "/resources/" + path));
+		assertThat(result).isNotPresent();
+	}
+
+	@ParameterizedTest  // CVE-2025-41242
+	@ValueSource(strings = {
+			"%20śpřìńġ.txt",
+			"%20%C5%9Bp%C5%99%C3%AC%C5%84%C4%A1.txt"
+	})
+	void fileSystemResourceLocationWithEncodedNonAsciiFilename(String path, @TempDir Path tempDir) throws Exception {
+		Path locationDir = Files.createDirectory(tempDir.resolve("static"));
+		Path file = locationDir.resolve(" śpřìńġ.txt");
+		Files.write(file, "file".getBytes(StandardCharsets.UTF_8));
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**",
+				new FileSystemResource(locationDir.toString() + "/"));
+
+		Optional<Resource> result = function.apply(initRequest("GET", "/resources/" + path));
+		assertThat(result).isPresent();
+		assertThat(result.get().getFile()).isEqualTo(file.toFile());
+	}
+
+	@Test  // CVE-2025-41242
+	void protectedDirectoryRevealedByDecodingNonAsciiCharactersIsRejected(@TempDir Path tempDir) throws Exception {
+		Path locationDir = Files.createDirectory(tempDir.resolve("public"));
+		Files.write(locationDir.resolve("response.txt"), "public".getBytes(StandardCharsets.UTF_8));
+		Path webInf = Files.createDirectory(locationDir.resolve("WEB-INF"));
+		Files.write(webInf.resolve("web.xml"), "secret".getBytes(StandardCharsets.UTF_8));
+		Path metaInf = Files.createDirectory(locationDir.resolve("META-INF"));
+		Files.write(metaInf.resolve("MANIFEST.MF"), "secret".getBytes(StandardCharsets.UTF_8));
+
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**",
+				new FileSystemResource(locationDir.toString() + "/"));
+
+		// A legitimate resource under the location is still served
+		assertThat(function.apply(initRequest("GET", "/resources/respons%65.txt"))).isPresent();
+
+		// U+0157 U+0145 U+0142 U+012D U+0149 U+014E U+0146 must not be truncated
+		// to "WEB-INF" while decoding the path, after it has passed validation.
+		String webInfDir = "ŗŅłĭŉŎņ";
+		assertThat(function.apply(initRequest("GET", "/resources/" + webInfDir + "/web.xm%6C"))).isEmpty();
+		assertThat(function.apply(initRequest("GET", "/resources/" + webInfDir + "/web%2Exml"))).isEmpty();
+
+		// U+014D U+0145 U+0154 U+0141 U+012D U+0149 U+014E U+0146 must not be truncated
+		// to "META-INF" while decoding the path, after it has passed validation.
+		String metaInfDir = "ōŅŔŁĭŉŎņ";
+		assertThat(function.apply(initRequest("GET", "/resources/" + metaInfDir + "/MANIFEST%2EMF"))).isEmpty();
+	}
+
 	private ServerRequest initRequest(String httpMethod, String requestUri) {
 		return new DefaultServerRequest(
 				PathPatternsTestUtils.initRequest(httpMethod, requestUri, true),
